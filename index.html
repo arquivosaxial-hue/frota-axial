@@ -884,7 +884,7 @@ function checklistDaMaquina(maquina, padrao) {
 // Quantos dias para trás o operador pode recuperar um checklist atrasado
 const DIAS_RETROATIVO = 30;
 // Versão do app (exibida na tela inicial). Bumpar junto com o sw.js.
-const APP_VERSION = 'v77';
+const APP_VERSION = 'v78';
 // Nunca recupera dias anteriores a esta data
 const DATA_INICIO_RETROATIVO = '2026-06-01';
 
@@ -968,21 +968,51 @@ function registroDoBanco(l) {
   };
 }
 
-async function listarRegistros() {
+// Data de N dias atrás, em 'AAAA-MM-DD'
+function isoDiasAtras(n) {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  return diaLocal(d);
+}
+
+// Colunas que a tela do OPERADOR precisa, e só elas.
+//
+// Ficam de fora as pesadas: 'checklist' sozinha é 569 bytes por linha, 36% de
+// toda a carga, e o operador nunca a lê. Também saem foto_url, fotos_extras e
+// os campos de validação. maquina_codigo, maquina_descricao e obra saem porque
+// o recarregar() já os reescreve a partir do cadastro atual da máquina, logo
+// abaixo — baixá-los era pagar por um valor que é jogado fora.
+const COLUNAS_OPERADOR =
+  'id,maquina_id,operador,status,horimetro,horimetro_na,motivo_parada,' +
+  'fim_parada_de,indisponivel_minutos,observacao,retroativo,complemento,' +
+  'ajuste_admin,data_ref,criado_em';
+
+// Quantos dias para trás o operador precisa enxergar. A conta de dias
+// pendentes olha DIAS_RETROATIVO (30); 45 dá folga para a máquina que está
+// parada há semanas continuar aparecendo como parada.
+const DIAS_JANELA_OPERADOR = 45;
+
+async function listarRegistros(opcoes = {}) {
   if (!supabaseClient || !navigator.onLine) return [];
   // O Supabase devolve no máximo 1000 linhas por consulta. Com a base crescendo,
   // uma consulta única cortava os registros mais antigos (eles sumiam dos
   // relatórios mesmo existindo no banco). Aqui buscamos em blocos até acabar.
   const TAM = 1000;
   const MAX_BLOCOS = 50;            // trava de segurança: até 50.000 registros
+  const colunas = opcoes.leve ? COLUNAS_OPERADOR : '*';
   try {
     let todos = [];
     for (let bloco = 0; bloco < MAX_BLOCOS; bloco++) {
       const de = bloco * TAM;
       const ate = de + TAM - 1;
+      let consulta = supabaseClient.from('registros').select(colunas)
+          .is('excluido_em', null);
+      // Filtrar por criado_em é seguro para a conta de dias pendentes: um
+      // registro nunca é criado ANTES da data a que se refere, então tudo que
+      // tem data_ref dentro da janela também tem criado_em dentro dela.
+      if (opcoes.desde) consulta = consulta.gte('criado_em', opcoes.desde);
       const { data, error } = await comTimeout(
-        supabaseClient.from('registros').select('*')
-          .is('excluido_em', null)
+        consulta
           .order('criado_em', { ascending: false })
           .range(de, ate), 15000);
       if (error) throw error;
@@ -6172,7 +6202,15 @@ function App() {
   }, []);
 
   async function recarregar() {
-    const [ms, os, rs, ci, rv] = await Promise.all([listarMaquinas(), listarObras(), listarRegistros(), lerChecklistConfig(), listarRevisoes()]);
+    // O operador é quem mais abre o app — seis obras, todo dia — e é quem menos
+    // precisa de dado. Ele lê status, medidor e dias pendentes; não lê
+    // checklist, foto nem histórico antigo. Carga enxuta e janelada para ele,
+    // carga inteira só para admin e validador, que são poucos e esporádicos.
+    const soOperador = modo === 'operador';
+    const opcoesReg = soOperador
+      ? { leve: true, desde: isoDiasAtras(DIAS_JANELA_OPERADOR) }
+      : {};
+    const [ms, os, rs, ci, rv] = await Promise.all([listarMaquinas(), listarObras(), listarRegistros(opcoesReg), lerChecklistConfig(), listarRevisoes()]);
     // Atualiza nome/código/obra de cada registro com o cadastro atual da máquina
     // (assim, renomear uma máquina reflete em todos os relatórios, inclusive antigos).
     const mapaM = {};
@@ -6231,6 +6269,7 @@ function App() {
   useEffect(() => {
     if (!ativo) return;
     let canal;
+    let pararEspera = null;
     (async () => {
       setCarregando(true);
       if (navigator.onLine && supabaseClient) {
@@ -6248,26 +6287,59 @@ function App() {
         } catch (e) { console.warn('semear', e); }
       }
       await recarregar();
-      if (supabaseClient && navigator.onLine) {
+      // Assinatura ao vivo só para admin e validador.
+      //
+      // O operador não ganha nada com ela: ele abre o app, lança o checklist da
+      // máquina dele e sai. Não precisa saber que outra obra registrou algo.
+      // Mantê-la ligada custava caro — cada evento em qualquer uma das quatro
+      // tabelas recarregava TUDO, em todo aparelho com o app aberto.
+      //
+      // E mesmo para o admin, os eventos vêm em rajada: salvar um checklist
+      // mexe em 'registros' e em 'maquinas', o que antes eram duas cargas
+      // completas seguidas. Agora uma rajada vira uma recarga só.
+      if (supabaseClient && navigator.onLine && modo !== 'operador') {
+        let timer = null;
+        const recarregarEmBreve = () => {
+          if (timer) clearTimeout(timer);
+          // 15 s: para quem valida, continua parecendo ao vivo; para a conta,
+          // junta a rajada de uma obra inteira enviando no fim do expediente.
+          timer = setTimeout(() => { timer = null; recarregar(); }, 15000);
+        };
+        pararEspera = () => { if (timer) clearTimeout(timer); };
         canal = supabaseClient.channel('frota')
-          .on('postgres_changes', { event:'*', schema:'public', table:'maquinas' }, recarregar)
-          .on('postgres_changes', { event:'*', schema:'public', table:'obras' }, recarregar)
-          .on('postgres_changes', { event:'*', schema:'public', table:'registros' }, recarregar)
-          .on('postgres_changes', { event:'*', schema:'public', table:'configuracoes' }, recarregar)
+          .on('postgres_changes', { event:'*', schema:'public', table:'maquinas' }, recarregarEmBreve)
+          .on('postgres_changes', { event:'*', schema:'public', table:'obras' }, recarregarEmBreve)
+          .on('postgres_changes', { event:'*', schema:'public', table:'registros' }, recarregarEmBreve)
+          .on('postgres_changes', { event:'*', schema:'public', table:'configuracoes' }, recarregarEmBreve)
           .subscribe();
       }
     })();
-    return () => { if (canal) supabaseClient.removeChannel(canal); };
+    return () => {
+      if (pararEspera) pararEspera();
+      if (canal) supabaseClient.removeChannel(canal);
+    };
   }, [ativo]);
 
   // Último status de cada máquina (a partir dos registros, já ordenados desc)
+  //
+  // Semeado com o status_atual do cadastro antes de olhar os registros. O
+  // operador carrega só os últimos 45 dias, então uma máquina sem registro
+  // nesse período não apareceria nem como parada nem como funcional. O
+  // cadastro é atualizado a cada envio, então ele responde por esse caso;
+  // qualquer registro dentro da janela sobrescreve logo abaixo.
   const ultimoStatus = {};
   const ultimoRegistroNaoFunc = {}; // máquina -> registro de parada em aberto
+  const resolvidoPorRegistro = new Set();
   for (const r of registros) {
-    if (ultimoStatus[r.maquinaId] === undefined) {
+    if (!resolvidoPorRegistro.has(r.maquinaId)) {
+      resolvidoPorRegistro.add(r.maquinaId);
       ultimoStatus[r.maquinaId] = r.status;
       if (r.status === 'nao_funcional') ultimoRegistroNaoFunc[r.maquinaId] = r;
     }
+  }
+  // Só agora o cadastro entra, e apenas onde o registro não respondeu.
+  for (const m of maquinas) {
+    if (!resolvidoPorRegistro.has(m.id) && m.statusAtual) ultimoStatus[m.id] = m.statusAtual;
   }
 
   // --- CRUD máquinas ---

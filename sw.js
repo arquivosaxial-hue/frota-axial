@@ -5,7 +5,7 @@
 
 // IMPORTANTE: ao publicar uma nova versão do app, troque o número da versão
 // abaixo (ex: v2, v3...). Isso força os celulares a baixarem a versão nova.
-const VERSION = 'frota-axial-v77';
+const VERSION = 'frota-axial-v78';
 const CACHE = VERSION;
 
 // O que o install baixa: só o que é pequeno e o app não abre sem.
