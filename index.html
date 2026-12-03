@@ -662,14 +662,18 @@ async function listarRevisoes() {
   } catch (e) { console.warn('listarRevisoes falha', e); return cacheLer('revisoes', []); }
 }
 
-async function inserirRevisao(maquina, dados) {
+async function inserirRevisao(maquina, dados, quem) {
   if (!supabaseClient) throw new Error('sem conexão');
-  // grava a revisão
+  // grava a revisão. responsavel/perfil entram desde que o validador também
+  // passou a poder lançar: com duas portas de entrada, "quem lançou isso?"
+  // deixa de ter resposta óbvia.
   const { error } = await supabaseClient.from('revisoes').insert({
     maquina_id: maquina.id,
     data_ref: dados.dataRef,
     horimetro: dados.horimetro,
     observacao: dados.observacao || null,
+    responsavel: (quem && quem.nome) || null,
+    perfil: (quem && quem.perfil) || null,
   });
   if (error) throw error;
   // atualiza o "horímetro da última revisão" da máquina (reinicia a contagem)
@@ -884,7 +888,7 @@ function checklistDaMaquina(maquina, padrao) {
 // Quantos dias para trás o operador pode recuperar um checklist atrasado
 const DIAS_RETROATIVO = 30;
 // Versão do app (exibida na tela inicial). Bumpar junto com o sw.js.
-const APP_VERSION = 'v78';
+const APP_VERSION = 'v79';
 // Nunca recupera dias anteriores a esta data
 const DATA_INICIO_RETROATIVO = '2026-06-01';
 
@@ -5258,9 +5262,14 @@ function TelaManutencao({ maquinas }) {
 }
 
 // Tela dedicada de revisões pendentes (aba própria no admin)
-function TelaRevisoesPendentes({ maquinas, revisoes, onVoltar, onRegistrarRevisao }) {
-  const lista = maquinasParaRevisao(maquinas);
-  const semBase = maquinasSemRevisao(maquinas);
+function TelaRevisoesPendentes({ maquinas, revisoes, onVoltar, onRegistrarRevisao, obraFixa }) {
+  // obraFixa: o validador entra por uma obra e só enxerga as máquinas dela,
+  // igual ao que já acontece em Problemas e Relatórios.
+  const doEscopo = obraFixa
+    ? maquinas.filter(m => (m.obra || 'Sem obra') === obraFixa)
+    : maquinas;
+  const lista = maquinasParaRevisao(doEscopo);
+  const semBase = maquinasSemRevisao(doEscopo);
   const [revisarMaq, setRevisarMaq] = useState(null);
   const [historicoMaq, setHistoricoMaq] = useState(null);
   return (
@@ -5269,7 +5278,10 @@ function TelaRevisoesPendentes({ maquinas, revisoes, onVoltar, onRegistrarRevisa
         <button onClick={onVoltar} style={{...S.botaoSec, padding:10, borderRadius:10}} aria-label="Voltar"><ArrowLeft size={20}/></button>
         <div>
           <h2 style={{margin:0, fontSize:22, fontWeight:800, color:COR.azul}}>Revisões</h2>
-          <p style={{margin:'2px 0 0', color:COR.cinza, fontSize:13.5}}>{lista.length > 0 ? `${lista.length} máquina(s) pendente(s) de revisão` : 'Manutenção em dia'}</p>
+          <p style={{margin:'2px 0 0', color:COR.cinza, fontSize:13.5}}>
+            {obraFixa ? obraFixa + ' · ' : ''}
+            {lista.length > 0 ? `${lista.length} máquina(s) pendente(s) de revisão` : 'Manutenção em dia'}
+          </p>
         </div>
       </div>
 
@@ -5793,7 +5805,7 @@ function LoginValidador({ onEntrar, onVoltar }) {
 }
 
 // Validador: escolher a obra
-function ValidadorSelecionaObra({ maquinas, registros, onEscolher, onAbrirRelatorio, onAbrirProblemas, onVoltar }) {
+function ValidadorSelecionaObra({ maquinas, registros, onEscolher, onAbrirRelatorio, onAbrirProblemas, onAbrirRevisoes, onVoltar }) {
   // conta registros pendentes de validação por obra
   const pendentesPorObra = {};
   for (const r of registros) {
@@ -5873,6 +5885,9 @@ function ValidadorSelecionaObra({ maquinas, registros, onEscolher, onAbrirRelato
               <div style={{borderTop:`1px solid ${COR.borda}`, padding:'8px 12px', display:'flex', justifyContent:'flex-end', gap:8, flexWrap:'wrap', background:'#FAFBFC'}}>
                 <button onClick={() => onAbrirProblemas(nome)} style={{display:'inline-flex', alignItems:'center', gap:6, background:'#FFFBEB', color:'#92400E', border:'1px solid #FDE68A', borderRadius:9, padding:'7px 14px', fontSize:13, fontWeight:700, cursor:'pointer', fontFamily:'inherit'}}>
                   <AlertTriangle size={15}/> Problemas da semana
+                </button>
+                <button onClick={() => onAbrirRevisoes(nome)} style={{display:'inline-flex', alignItems:'center', gap:6, background:'#F0FDF4', color:'#166534', border:'1px solid #A7F3D0', borderRadius:9, padding:'7px 14px', fontSize:13, fontWeight:700, cursor:'pointer', fontFamily:'inherit'}}>
+                  <Wrench size={15}/> Revisões
                 </button>
                 <button onClick={() => onAbrirRelatorio(nome)} style={{display:'inline-flex', alignItems:'center', gap:6, background:'#EFF6FF', color:COR.azul, border:'1px solid #BFD4EC', borderRadius:9, padding:'7px 14px', fontSize:13, fontWeight:700, cursor:'pointer', fontFamily:'inherit'}}>
                   <BarChart3 size={15}/> Relatório desta obra
@@ -6082,6 +6097,7 @@ function App() {
   const [valTela, setValTela] = useState('validar'); // 'validar' | 'relatorios'
   const [valObraRelatorio, setValObraRelatorio] = useState(null); // obra travada p/ relatório
   const [valObraProblemas, setValObraProblemas] = useState(null); // obra travada p/ problemas
+  const [valObraRevisoes, setValObraRevisoes] = useState(null);   // obra travada p/ revisões
   const [maquinas, setMaquinas] = useState([]);
   const [revisoes, setRevisoes] = useState([]);
   const [movimentacoes, setMovimentacoes] = useState([]);
@@ -6131,6 +6147,7 @@ function App() {
     // 3) VALIDADOR
     if (modo === 'validador') {
       if (valObraProblemas) { setValObraProblemas(null); return true; }
+      if (valObraRevisoes) { setValObraRevisoes(null); return true; }
       if (valObraRelatorio) { setValObraRelatorio(null); return true; }
       if (valObra) { setValObra(null); return true; }
       if (logadoValidador) { setValTela('validar'); }
@@ -6364,7 +6381,21 @@ function App() {
   }
 
   async function registrarRevisao(maquina, dados) {
-    await inserirRevisao(maquina, dados);
+    const quem = { nome: responsavel || null, perfil: modo === 'validador' ? 'validador' : 'admin' };
+    await inserirRevisao(maquina, dados, quem);
+    // Lançar revisão zera a contagem até a próxima — é a ação que mais mexe no
+    // semáforo de manutenção, e até agora não deixava rastro nenhum.
+    await registrarMovimentacao({
+      responsavel: quem.nome || (quem.perfil === 'validador' ? 'Validador' : 'Administrador'),
+      perfil: quem.perfil,
+      acao: 'Registrou revisão',
+      maquinaId: maquina.id,
+      maquinaNome: `${maquina.codigo ? maquina.codigo+' · ' : ''}${maquina.descricao}`,
+      dataRef: dados.dataRef || null,
+      valorAntigo: maquina.horimetroUltimaManutencao != null ? String(maquina.horimetroUltimaManutencao) : null,
+      valorNovo: dados.horimetro != null ? String(dados.horimetro) : null,
+      detalhe: dados.observacao || null,
+    });
     aviso('Revisão registrada.');
     recarregar();
   }
@@ -6697,6 +6728,10 @@ function App() {
         <main style={{padding:'24px 16px 60px'}}>
           {carregando ? (
             <p style={{textAlign:'center', color:COR.cinza, padding:'40px 0'}}>Carregando…</p>
+          ) : valObraRevisoes ? (
+            <TelaRevisoesPendentes maquinas={maquinas} revisoes={revisoes}
+              obraFixa={valObraRevisoes} onVoltar={() => setValObraRevisoes(null)}
+              onRegistrarRevisao={registrarRevisao} />
           ) : valObraProblemas ? (
             <TelaProblemas registros={registros} maquinas={maquinas} obras={obras}
               obraFixa={valObraProblemas} onVoltar={() => setValObraProblemas(null)} />
@@ -6704,7 +6739,8 @@ function App() {
             <TelaRelatorios registros={registros} maquinas={maquinas} obraFixa={valObraRelatorio} onVoltar={() => setValObraRelatorio(null)} onSalvarAjuste={salvarAjusteRegistro} />
           ) : !valObra ? (
             <ValidadorSelecionaObra maquinas={maquinas} registros={registros} onEscolher={setValObra}
-              onAbrirRelatorio={setValObraRelatorio} onAbrirProblemas={setValObraProblemas} onVoltar={sairValidador} />
+              onAbrirRelatorio={setValObraRelatorio} onAbrirProblemas={setValObraProblemas}
+              onAbrirRevisoes={setValObraRevisoes} onVoltar={sairValidador} />
           ) : (
             <ValidadorRegistros obra={valObra} registros={registros} maquinas={maquinas} onValidar={validarRegistro} onVoltar={() => setValObra(null)} />
           )}
